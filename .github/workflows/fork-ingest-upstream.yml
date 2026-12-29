@@ -1,0 +1,108 @@
+name: Fork Ingest Upstream Release
+
+on:
+  schedule:
+    # Check upstream every 6 hours for newly published Panel de Control releases.
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Specific upstream tag to ingest (leave blank for latest)"
+        required: false
+        default: ""
+        type: string
+      feature_branch:
+        description: "Fork branch whose commits are replayed onto the upstream release"
+        required: false
+        default: "feat/rog-xbox-ally-x20"
+        type: string
+      force:
+        description: "Rebuild and re-upload even if this fork release already exists"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: fork-ingest-upstream
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    # Never run this workflow on upstream if accidentally copied there.
+    if: github.repository != 'Hooandee/panel-de-control'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --quiet pytest
+
+      - name: Ingest upstream release, replay fork changes, test, and package
+        id: ingest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ inputs.upstream_tag || '' }}
+          FEATURE_BRANCH: ${{ inputs.feature_branch || 'feat/rog-xbox-ally-x20' }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          args=(
+            --upstream-repo Hooandee/panel-de-control
+            --fork-repo "$GITHUB_REPOSITORY"
+            --feature-branch "$FEATURE_BRANCH"
+            --out-dir "$RUNNER_TEMP/fork-release"
+          )
+          if [ -n "$UPSTREAM_TAG" ]; then
+            args+=(--upstream-tag "$UPSTREAM_TAG")
+          fi
+          if [ "$FORCE" = "true" ]; then
+            args+=(--force)
+          fi
+          python3 scripts/fork_ingest_release.py "${args[@]}"
+
+      - name: Publish fork GitHub release
+        if: steps.ingest.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ingest.outputs.tag_name }}
+          TITLE: ${{ steps.ingest.outputs.release_title }}
+          ZIP_PATH: ${{ steps.ingest.outputs.zip_path }}
+          NOTES_PATH: ${{ steps.ingest.outputs.notes_path }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_PATH" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_PATH" \
+              --draft=false
+          else
+            gh release create "$TAG" "$ZIP_PATH" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_PATH" \
+              --draft
+            id=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+            gh api --silent -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" \
+              -F draft=false \
+              -f make_latest=legacy
+          fi
